@@ -1,0 +1,17 @@
+name: claude-artifacts
+version: "0.1.0"
+manifest_version: 2
+api_version: 1
+description: "Publish real claude.ai artifacts from Hermes through your logged-in Claude Code CLI, update them in place, and get comments that viewers send to Claude back into the Hermes session that published them."
+author: Niklas Kietaibl
+license: MIT
+tags: [artifacts, claude, claude-code, publishing, comments, html]
+provides_tools:
+  - claude_artifact_publish
+  - claude_artifact_comments
+  - claude_artifact_watch
+provides_hooks:
+  - on_session_start
+  - pre_llm_call
+provides_commands:
+  - claude-artifacts

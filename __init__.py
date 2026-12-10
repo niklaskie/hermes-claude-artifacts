@@ -111,12 +111,13 @@ def register(ctx) -> None:
     def handle_publish(args: dict, **kw) -> str:
         try:
             cfg = core.load_config()
-            res = core.publish(str(args.get("path") or ""), args.get("url") or None, _cwd(), cfg)
-            if not res.get("success"):
-                return json.dumps(res)
             watch = args.get("watch")
             watch = cfg.get("watch_by_default", True) if watch is None else bool(watch)
             key = _session_key()
+            res = core.publish(str(args.get("path") or ""), args.get("url") or None, _cwd(), cfg,
+                               publisher=_relay.publish if (watch and key) else None)
+            if not res.get("success"):
+                return json.dumps(res)
             core.update_artifact(res["url"], path=res["path"], session_key=key or None,
                                  session_id=kw.get("session_id") or None,
                                  conversation_id=kw.get("conversation_id") or None,
@@ -180,7 +181,10 @@ def register(ctx) -> None:
                                     or getattr(mgr, "has_tui_message_injector", False)):
             return
         if _relay.watcher is None or not _relay.watcher.running():
-            _ensure_quiet()
+            # Re-arming may re-publish files (seconds); never block the user's turn on it.
+            import threading
+            threading.Thread(target=_ensure_quiet, name="claude-artifacts-resume",
+                             daemon=True).start()
 
     ctx.register_hook("on_session_start", _resume)
     ctx.register_hook("pre_llm_call", _resume)

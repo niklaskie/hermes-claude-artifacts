@@ -94,6 +94,7 @@ personal gallery. Create it once with
   **sleeps** — no polling. claude.ai wakes it when a comment is sent to Claude.
 - Each wake is one short turn on the configured model (Haiku by default: ~$0.002 per wake in
   API-equivalent terms, billed against your subscription). Publishing is one short turn too.
+- claude.ai only wakes the session that *published* an artifact, so publishing runs through the relay session too (a plain watch never wakes). After a restart the relay re-publishes each watched file in place once to re-arm.
 - The relay process may only call `ArtifactComments watch/read/status/list` and
   `Artifact read/status`; every other tool call is denied in a permission callback. It cannot
   publish, reply on the page, resolve threads, read files or run commands.

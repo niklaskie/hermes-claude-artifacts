@@ -161,7 +161,10 @@ def run_claude(prompt: str, cwd: str, cfg: dict, tools: str = "Artifact,Artifact
         return {"is_error": True, "result": (out.stdout or out.stderr).strip()[-800:]}
 
 
-def publish(path: str, url: str | None, cwd: str, cfg: dict) -> dict:
+def publish(path: str, url: str | None, cwd: str, cfg: dict,
+            publisher: Callable[[str, str | None], dict] | None = None) -> dict:
+    """Validate and publish. With `publisher` (the relay's long-lived session) the artifact is
+    published from the session that will be woken by its comments; otherwise one-shot."""
     p = Path(os.path.expanduser(path))
     if not p.is_absolute():
         p = Path(cwd or os.getcwd()) / p
@@ -175,6 +178,12 @@ def publish(path: str, url: str | None, cwd: str, cfg: dict) -> dict:
         return {"success": False, "error": "file is larger than 5 MB"}
     if url and not URL_RE.fullmatch(url):
         return {"success": False, "error": "url must be a https://claude.ai/artifact/<id> link"}
+    if publisher is not None:
+        t0 = time.time()
+        res = publisher(str(p), url)
+        if res.get("success"):
+            res.update(path=str(p), seconds=round(time.time() - t0, 1))
+        return res
     target = (f"Update the existing artifact {url} in place" if url
               else "Publish it as a new private artifact")
     prompt = (f"{target} with the Artifact tool, using the file {p.name} in the current directory. "
@@ -214,23 +223,44 @@ class Relay:
         self.watcher: Watcher | None = None
         self._lock = threading.Lock()
 
-    def ensure(self) -> None:
+    def _watcher(self) -> tuple[Watcher, bool]:
+        """Return the live watcher and whether it was (re)started just now."""
         if not getattr(self, "_atexit", False):
             atexit.register(self.stop)
             self._atexit = True
+        with self._lock:
+            if self.watcher is not None and self.watcher.running():
+                return self.watcher, False
+            cfg = load_config()
+            self.watcher = Watcher(
+                claude_bin=cfg["claude_bin"], config_dir=cfg.get("claude_config_dir"),
+                model=cfg["model"], workdir=str(data_dir() / "watch"),
+                on_comment=self.on_comment, log_path=str(data_dir() / "watch.log"))
+            with _state_lock:
+                self.watcher._seen.update(load_state().get("seen", []))
+            self.watcher.start()
+            return self.watcher, True
+
+    def publish(self, path: str, url: str | None) -> dict:
+        w, _ = self._watcher()
+        return w.publish(path, url)
+
+    def ensure(self) -> None:
         urls = watched_urls()
         if not urls:
             return
-        with self._lock:
-            if self.watcher is None or not self.watcher.running():
-                cfg = load_config()
-                self.watcher = Watcher(
-                    claude_bin=cfg["claude_bin"], config_dir=cfg.get("claude_config_dir"),
-                    model=cfg["model"], workdir=str(data_dir() / "watch"),
-                    on_comment=self.on_comment, log_path=str(data_dir() / "watch.log"))
-                with _state_lock:
-                    self.watcher._seen.update(load_state().get("seen", []))
-            self.watcher.watch(urls)
+        w, fresh = self._watcher()
+        if fresh:
+            # A new session is not woken by comments until it has published the artifact
+            # itself. Re-publish each watched file in place (same URL, same content).
+            arts = load_state()["artifacts"]
+            for u in urls:
+                fp = (arts.get(u) or {}).get("path")
+                if fp and os.path.isfile(fp):
+                    res = w.publish(fp, u)
+                    if not res.get("success"):
+                        log.warning("claude-artifacts: re-arm of %s failed: %s", u, res.get("error"))
+        w.watch(urls)
 
     def stop(self) -> None:
         with self._lock:

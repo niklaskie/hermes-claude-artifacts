@@ -8,8 +8,11 @@ official Agent SDK uses), so the plugin needs no extra Python dependency:
 * Claude arms ``ArtifactComments watch`` for every URL. A comment that a viewer
   sends to Claude wakes the session; Claude then prints one JSON line per new
   comment, which we parse and hand to ``on_comment``.
-* Only read/watch actions are permitted: the watcher can never publish, reply
-  on the page or resolve threads.
+* Publishing goes through this same session: claude.ai only wakes the session
+  that published an artifact ("auto-replies armed"); a watch alone never does.
+* Permissions are answered here: ArtifactComments read/watch, Artifact
+  read/status, and Artifact publish (+ Read) only for the one file Hermes is
+  publishing right now. It can never reply on the page or resolve threads.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -28,9 +32,11 @@ log = logging.getLogger("claude_artifacts.watcher")
 MARK = "CLAUDE_ARTIFACT_COMMENT "
 
 SYSTEM_PROMPT = (
-    "You are a silent relay for Claude artifact comments. You never publish, edit, reply "
-    "on the page, resolve threads or talk to viewers. Your only job: keep the artifacts the "
-    "user names under an ArtifactComments watch, and whenever comments reach you, read them "
+    "You are a silent relay for Claude artifact comments. You never edit files, reply on "
+    "the page, resolve threads or talk to viewers. You publish only when the user asks for "
+    "one exact file, then answer with one line: " "ARTIFACT_PUBLISHED <url>. "
+    "Keep the artifacts the user names under an ArtifactComments watch, and whenever "
+    "comments reach you, read them "
     "with ArtifactComments read and print exactly one line per NEW comment you have not "
     "printed before, in this format and nothing else:\n"
     f"{MARK}" '{"url": "<artifact url>", "thread": "<thread id or empty>", '
@@ -65,6 +71,8 @@ class Watcher:
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._watched: set[str] = set()
+        self._pub_lock = threading.Lock()
+        self._pending: dict | None = None
         self._seen: set[str] = set()
         self.last_error = ""
         self.started_at = 0.0
@@ -74,12 +82,37 @@ class Watcher:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    # ------------------------------------------------------------- publishing
+    def publish(self, path: str, url: str | None, timeout: float = 240) -> dict:
+        """Publish/update `path` from this session so its comments wake us."""
+        with self._pub_lock:
+            self.start()
+            ev = threading.Event()
+            self._pending = {"path": path, "url": url, "event": ev, "result": None, "text": ""}
+            target = (f"Update the existing artifact {url} in place" if url
+                      else "Publish it as a new private artifact")
+            self.send(f"Please publish the file {path}: {target} with the Artifact tool "
+                      "(action publish, file_path exactly as given). Do not change the file and "
+                      "do not share it. I want comments that viewers send to Claude on it to "
+                      "reach this session. Then answer with only: ARTIFACT_PUBLISHED <url>")
+            ok = ev.wait(timeout)
+            res, self._pending = self._pending, None
+            if not ok:
+                return {"success": False, "error": f"publish timed out after {timeout:.0f}s"}
+            found = re.findall(r"https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9_-]+",
+                               res.get("text") or "")
+            if res.get("error") or not found:
+                return {"success": False,
+                        "error": (res.get("error") or res.get("text") or "publish failed")[:800]}
+            self._watched.add(found[-1])
+            return {"success": True, "url": found[-1]}
+
     def _cmd(self) -> list[str]:
         # No -p: like the Agent SDK, run as a streaming main-loop session. Only those keep a
         # comment watch connected and get woken when a viewer sends a comment to Claude.
         cmd = [self.claude_bin, "--input-format", "stream-json",
                "--output-format", "stream-json", "--verbose",
-               "--tools", "Artifact,ArtifactComments",
+               "--tools", "Artifact,ArtifactComments,Read",
                "--permission-prompt-tool", "stdio",
                "--permission-mode", "default",
                "--strict-mcp-config", "--setting-sources", "",
@@ -165,8 +198,17 @@ class Watcher:
     def _answer_permission(self, rid: str, req: dict) -> None:
         tool, inp = req.get("tool_name"), req.get("input") or {}
         ok = inp.get("action") in ALLOWED_ACTIONS.get(tool, set())
+        pend = self._pending
+        if pend and not ok:
+            fp = os.path.realpath(str(inp.get("file_path") or ""))
+            same = fp == os.path.realpath(pend["path"])
+            if tool == "Read" and same:
+                ok = True
+            elif (tool == "Artifact" and inp.get("action") == "publish" and same
+                  and (inp.get("url") or None) == pend["url"]):
+                ok = True
         resp = ({"behavior": "allow", "updatedInput": inp} if ok else
-                {"behavior": "deny", "message": "claude-artifacts relay: read/watch only."})
+                {"behavior": "deny", "message": "claude-artifacts relay: not permitted."})
         self._log(f"perm {tool} {inp.get('action')} -> {resp['behavior']}")
         self._write({"type": "control_response", "response": {
             "subtype": "success", "request_id": rid, "response": resp}})
@@ -204,6 +246,14 @@ class Watcher:
                         if c.lstrip().startswith("Not watching"):
                             self.last_error = c[:300]
             elif t == "result":
+                pend = self._pending
+                text = str(msg.get("result") or "")
+                if pend and not pend["event"].is_set() and (
+                        "ARTIFACT_PUBLISHED" in text or msg.get("is_error")):
+                    pend["text"] = text
+                    if msg.get("is_error"):
+                        pend["error"] = text or str(msg.get("subtype"))
+                    pend["event"].set()
                 self.cost_usd = float(msg.get("total_cost_usd") or self.cost_usd)
                 if msg.get("is_error"):
                     self.last_error = str(msg.get("result") or msg.get("subtype"))

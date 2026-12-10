@@ -84,6 +84,10 @@ class Watcher:
         env = {k: v for k, v in os.environ.items()
                if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDECODE")}
         env["CLAUDE_CODE_ARTIFACT"] = "1"
+        # ArtifactComments only arms a watch in a main-loop session (interactive, SDK or
+        # background), never in a plain print session. We speak the SDK's stream-json control
+        # protocol, so identify as the SDK does; without this every watch is refused.
+        env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-py"
         if self.config_dir:
             env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(self.config_dir)
         return env
@@ -183,6 +187,14 @@ class Watcher:
                         self._handle_text(block.get("text") or "")
                     elif block.get("type") == "tool_use":
                         self._log(f"tool {block.get('name')} {json.dumps(block.get('input'))[:300]}")
+            elif t == "user":
+                for block in (msg.get("message") or {}).get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        c = block.get("content")
+                        c = c if isinstance(c, str) else json.dumps(c)
+                        self._log("tool_result " + c[:400].replace("\n", " "))
+                        if c.lstrip().startswith("Not watching"):
+                            self.last_error = c[:300]
             elif t == "result":
                 self.cost_usd = float(msg.get("total_cost_usd") or self.cost_usd)
                 if msg.get("is_error"):
